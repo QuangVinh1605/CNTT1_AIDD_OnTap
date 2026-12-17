@@ -49,6 +49,21 @@ class StayServiceProblem1Test {
   }
 
   @Test
+  void listStaysSupportsStatusOnlyAndCombinedFilters() {
+    when(stayRepository.findByStatusOrderByIdAsc(StayStatus.BOOKED)).thenReturn(List.of());
+    when(stayRepository.findByPetNameContainingIgnoreCaseAndStatusOrderByIdAsc(
+            "milo", StayStatus.BOOKED))
+        .thenReturn(List.of());
+
+    stayService.listStays("  ", "BOOKED");
+    stayService.listStays("milo", "BOOKED");
+
+    verify(stayRepository).findByStatusOrderByIdAsc(StayStatus.BOOKED);
+    verify(stayRepository)
+        .findByPetNameContainingIgnoreCaseAndStatusOrderByIdAsc("milo", StayStatus.BOOKED);
+  }
+
+  @Test
   void listStaysRejectsInvalidStatusWith400() {
     ApiException ex =
         assertThrows(ApiException.class, () -> stayService.listStays(null, "UNKNOWN"));
@@ -56,33 +71,47 @@ class StayServiceProblem1Test {
   }
 
   @Test
-  void createStayComputesPriceAndSavesBookedStay() {
-    CreateStayRequest req = new CreateStayRequest();
-    req.setPetName(" Tom ");
-    req.setOwnerName(" Nguyen An ");
-    req.setKennelType("LARGE");
-    req.setCheckInDate("2026-12-26");
-    req.setNights(3);
+  void createStayComputesLargeAndSmallPricesIncludingTodayCheckIn() {
+    CreateStayRequest largeReq = new CreateStayRequest();
+    largeReq.setPetName(" Tom ");
+    largeReq.setOwnerName(" Nguyen An ");
+    largeReq.setKennelType("LARGE");
+    largeReq.setCheckInDate("2026-12-26");
+    largeReq.setNights(3);
 
-    when(stayRepository.countByCheckInDateAndKennelTypeAndStatus(
-            LocalDate.of(2026, 12, 26), KennelType.LARGE, StayStatus.BOOKED))
+    CreateStayRequest smallTodayReq = validCreateRequest("2026-12-20", 1);
+
+    when(stayRepository.countByCheckInDateAndKennelTypeAndStatus(any(), any(), eqBooked()))
         .thenReturn(0L);
     when(stayRepository.save(any(Stay.class))).thenAnswer(inv -> inv.getArgument(0));
 
-    Stay created = stayService.createStay(req);
+    Stay createdLarge = stayService.createStay(largeReq);
+    Stay createdSmall = stayService.createStay(smallTodayReq);
 
-    assertEquals("Tom", created.getPetName());
-    assertEquals("Nguyen An", created.getOwnerName());
-    assertEquals(KennelType.LARGE, created.getKennelType());
-    assertEquals(750_000, created.getTotalPrice());
-    assertEquals(StayStatus.BOOKED, created.getStatus());
+    assertEquals("Tom", createdLarge.getPetName());
+    assertEquals("Nguyen An", createdLarge.getOwnerName());
+    assertEquals(KennelType.LARGE, createdLarge.getKennelType());
+    assertEquals(750_000, createdLarge.getTotalPrice());
+    assertEquals(StayStatus.BOOKED, createdLarge.getStatus());
+
+    assertEquals(200_000, createdSmall.getTotalPrice());
+    assertEquals(LocalDate.of(2026, 12, 20), createdSmall.getCheckInDate());
   }
 
   @Test
-  void createStayRejectsPastDateWith400() {
-    CreateStayRequest req = validCreateRequest("2026-12-19", 2);
-    ApiException ex = assertThrows(ApiException.class, () -> stayService.createStay(req));
-    assertEquals(HttpStatus.BAD_REQUEST, ex.getStatus());
+  void createStayRejectsInvalidFieldsAndPastDateWith400() {
+    CreateStayRequest past = validCreateRequest("2026-12-19", 2);
+    CreateStayRequest blankPet = validCreateRequest("2026-12-24", 2);
+    blankPet.setPetName("   ");
+    CreateStayRequest badKennel = validCreateRequest("2026-12-24", 2);
+    badKennel.setKennelType("XL");
+    CreateStayRequest nullNights = validCreateRequest("2026-12-24", 2);
+    nullNights.setNights(null);
+
+    assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApiException.class, () -> stayService.createStay(past)).getStatus());
+    assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApiException.class, () -> stayService.createStay(blankPet)).getStatus());
+    assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApiException.class, () -> stayService.createStay(badKennel)).getStatus());
+    assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApiException.class, () -> stayService.createStay(nullNights)).getStatus());
   }
 
   @Test
@@ -105,30 +134,41 @@ class StayServiceProblem1Test {
   }
 
   @Test
-  void cancelStayTransitionsBookedToCancelledWithoutDeleting() {
+  void cancelStayUsesPessimisticLockAndTransitionsBookedToCancelledWithoutDeleting() {
     Stay booked = new Stay();
     booked.setId(1L);
     booked.setStatus(StayStatus.BOOKED);
-    when(stayRepository.findById(1L)).thenReturn(Optional.of(booked));
+    when(stayRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(booked));
     when(stayRepository.save(any(Stay.class))).thenAnswer(inv -> inv.getArgument(0));
 
     Stay cancelled = stayService.cancelStay(1L);
 
     assertEquals(StayStatus.CANCELLED, cancelled.getStatus());
+    verify(stayRepository).findByIdForUpdate(1L);
     verify(stayRepository, never()).delete(any());
     verify(stayRepository, never()).deleteById(any());
   }
 
   @Test
-  void cancelStayRejectsNonBookedWith409AndMissingWith404() {
+  void cancelStayRejectsCancelledOrCompletedWith409AndMissingWith404() {
     Stay cancelled = new Stay();
     cancelled.setId(4L);
     cancelled.setStatus(StayStatus.CANCELLED);
-    when(stayRepository.findById(4L)).thenReturn(Optional.of(cancelled));
-    when(stayRepository.findById(999L)).thenReturn(Optional.empty());
+    Stay completed = new Stay();
+    completed.setId(5L);
+    completed.setStatus(StayStatus.COMPLETED);
+
+    when(stayRepository.findByIdForUpdate(4L)).thenReturn(Optional.of(cancelled));
+    when(stayRepository.findByIdForUpdate(5L)).thenReturn(Optional.of(completed));
+    when(stayRepository.findByIdForUpdate(999L)).thenReturn(Optional.empty());
 
     assertEquals(HttpStatus.CONFLICT, assertThrows(ApiException.class, () -> stayService.cancelStay(4L)).getStatus());
+    assertEquals(HttpStatus.CONFLICT, assertThrows(ApiException.class, () -> stayService.cancelStay(5L)).getStatus());
     assertEquals(HttpStatus.NOT_FOUND, assertThrows(ApiException.class, () -> stayService.cancelStay(999L)).getStatus());
+  }
+
+  private static StayStatus eqBooked() {
+    return org.mockito.ArgumentMatchers.eq(StayStatus.BOOKED);
   }
 
   private CreateStayRequest validCreateRequest(String checkInDate, int nights) {

@@ -96,7 +96,7 @@ public class StayService {
 
   @Transactional
   public Stay cancelStay(Long stayId) {
-    Stay stay = findStayOrThrow(stayId);
+    Stay stay = findStayForUpdateOrThrow(stayId);
     if (stay.getStatus() != StayStatus.BOOKED) {
       throw new ApiException(HttpStatus.CONFLICT, "Only BOOKED stays can be cancelled");
     }
@@ -106,7 +106,7 @@ public class StayService {
 
   @Transactional
   public RescheduleResponse rescheduleStay(Long stayId, RescheduleRequest request) {
-    Stay stay = findStayOrThrow(stayId);
+    Stay stay = findStayForUpdateOrThrow(stayId);
     if (stay.getStatus() != StayStatus.BOOKED) {
       throw new ApiException(HttpStatus.CONFLICT, "Only BOOKED stays can be rescheduled");
     }
@@ -167,7 +167,7 @@ public class StayService {
 
   @Transactional
   public Stay completeStay(Long stayId, CompleteStayRequest request) {
-    Stay stay = findStayOrThrow(stayId);
+    Stay stay = findStayForUpdateOrThrow(stayId);
     if (stay.getStatus() != StayStatus.BOOKED) {
       throw new ApiException(HttpStatus.CONFLICT, "Only BOOKED stays can be completed");
     }
@@ -213,6 +213,12 @@ public class StayService {
   private Stay findStayOrThrow(Long stayId) {
     return stayRepository
         .findById(stayId)
+        .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Stay not found: " + stayId));
+  }
+
+  private Stay findStayForUpdateOrThrow(Long stayId) {
+    return stayRepository
+        .findByIdForUpdate(stayId)
         .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Stay not found: " + stayId));
   }
 

@@ -38,9 +38,9 @@ class StayServiceProblem2Test {
   }
 
   @Test
-  void rescheduleThreeOrMoreDaysBeforeChargesZeroFeeAndLogsHistory() {
-    Stay milo = stay(1L, KennelType.SMALL, "2026-12-25", 400_000, StayStatus.BOOKED, 0, 0);
-    when(stayRepository.findById(1L)).thenReturn(Optional.of(milo));
+  void rescheduleThreeDaysBeforeChargesZeroFeeAndUsesPessimisticLock() {
+    Stay stay = stay(1L, KennelType.SMALL, "2026-12-23", 400_000, StayStatus.BOOKED, 0, 0);
+    when(stayRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(stay));
     when(stayRepository.countByCheckInDateAndKennelTypeAndStatus(
             LocalDate.of(2026, 12, 27), KennelType.SMALL, StayStatus.BOOKED))
         .thenReturn(0L);
@@ -53,10 +53,11 @@ class StayServiceProblem2Test {
               return log;
             });
     when(rescheduleLogRepository.findByStayIdOrderByIdAsc(1L))
-        .thenAnswer(inv -> List.of(log(1L, milo, "2026-12-25", "2026-12-27", 5, 0, "2026-12-20")));
+        .thenAnswer(inv -> List.of(log(1L, stay, "2026-12-23", "2026-12-27", 3, 0, "2026-12-20")));
 
     RescheduleResponse res = stayService.rescheduleStay(1L, request("2026-12-27"));
 
+    verify(stayRepository).findByIdForUpdate(1L);
     assertEquals(0, res.getFee());
     assertEquals(1, res.getStay().getRescheduleCount());
     assertEquals(LocalDate.of(2026, 12, 27), res.getStay().getCheckInDate());
@@ -64,14 +65,14 @@ class StayServiceProblem2Test {
 
     ArgumentCaptor<RescheduleLog> logCaptor = ArgumentCaptor.forClass(RescheduleLog.class);
     verify(rescheduleLogRepository).save(logCaptor.capture());
-    assertEquals(LocalDate.of(2026, 12, 25), logCaptor.getValue().getOldDate());
-    assertEquals(5, logCaptor.getValue().getDaysBefore());
+    assertEquals(LocalDate.of(2026, 12, 23), logCaptor.getValue().getOldDate());
+    assertEquals(3, logCaptor.getValue().getDaysBefore());
   }
 
   @Test
-  void rescheduleTwoDaysBeforeCharges15PercentBasedOnTodayToOldDate() {
-    Stay bong = stay(2L, KennelType.SMALL, "2026-12-22", 600_000, StayStatus.BOOKED, 0, 0);
-    when(stayRepository.findById(2L)).thenReturn(Optional.of(bong));
+  void rescheduleOneDayBeforeCharges15PercentAndAccumulatesTotalFee() {
+    Stay stay = stay(2L, KennelType.SMALL, "2026-12-21", 600_000, StayStatus.BOOKED, 1, 90_000);
+    when(stayRepository.findByIdForUpdate(2L)).thenReturn(Optional.of(stay));
     when(stayRepository.countByCheckInDateAndKennelTypeAndStatus(
             LocalDate.of(2026, 12, 29), KennelType.SMALL, StayStatus.BOOKED))
         .thenReturn(0L);
@@ -82,13 +83,14 @@ class StayServiceProblem2Test {
     RescheduleResponse res = stayService.rescheduleStay(2L, request("2026-12-29"));
 
     assertEquals(90_000, res.getFee());
-    assertEquals(90_000, res.getStay().getTotalFee());
+    assertEquals(180_000, res.getStay().getTotalFee());
+    assertEquals(2, res.getStay().getRescheduleCount());
   }
 
   @Test
   void rescheduleSameDayCharges30PercentAndChecksKennelTypeSeparately() {
     Stay lucky = stay(3L, KennelType.LARGE, "2026-12-20", 500_000, StayStatus.BOOKED, 0, 0);
-    when(stayRepository.findById(3L)).thenReturn(Optional.of(lucky));
+    when(stayRepository.findByIdForUpdate(3L)).thenReturn(Optional.of(lucky));
     when(stayRepository.countByCheckInDateAndKennelTypeAndStatus(
             LocalDate.of(2026, 12, 26), KennelType.LARGE, StayStatus.BOOKED))
         .thenReturn(0L);
@@ -103,20 +105,26 @@ class StayServiceProblem2Test {
   }
 
   @Test
-  void rescheduleBlocksThirdAttemptWith409() {
-    Stay stay = stay(1L, KennelType.SMALL, "2026-12-28", 400_000, StayStatus.BOOKED, 2, 0);
-    when(stayRepository.findById(1L)).thenReturn(Optional.of(stay));
+  void rescheduleBlocksThirdAttemptAndNonBookedWith409() {
+    Stay maxed = stay(1L, KennelType.SMALL, "2026-12-28", 400_000, StayStatus.BOOKED, 2, 0);
+    Stay cancelled = stay(4L, KennelType.SMALL, "2026-12-28", 200_000, StayStatus.CANCELLED, 0, 0);
+    when(stayRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(maxed));
+    when(stayRepository.findByIdForUpdate(4L)).thenReturn(Optional.of(cancelled));
 
-    ApiException ex =
-        assertThrows(
-            ApiException.class, () -> stayService.rescheduleStay(1L, request("2026-12-30")));
-    assertEquals(HttpStatus.CONFLICT, ex.getStatus());
+    assertEquals(
+        HttpStatus.CONFLICT,
+        assertThrows(ApiException.class, () -> stayService.rescheduleStay(1L, request("2026-12-30")))
+            .getStatus());
+    assertEquals(
+        HttpStatus.CONFLICT,
+        assertThrows(ApiException.class, () -> stayService.rescheduleStay(4L, request("2026-12-30")))
+            .getStatus());
   }
 
   @Test
   void rescheduleBlocksOverdueStayWith409() {
     Stay overdue = stay(9L, KennelType.SMALL, "2026-12-19", 200_000, StayStatus.BOOKED, 0, 0);
-    when(stayRepository.findById(9L)).thenReturn(Optional.of(overdue));
+    when(stayRepository.findByIdForUpdate(9L)).thenReturn(Optional.of(overdue));
 
     ApiException ex =
         assertThrows(
@@ -125,10 +133,17 @@ class StayServiceProblem2Test {
   }
 
   @Test
-  void rescheduleRejectsSameDateOrPastNewDateWith400() {
+  void rescheduleRejectsNullBodyInvalidDateSameDateOrPastNewDateWith400() {
     Stay bong = stay(2L, KennelType.SMALL, "2026-12-22", 600_000, StayStatus.BOOKED, 0, 0);
-    when(stayRepository.findById(2L)).thenReturn(Optional.of(bong));
+    when(stayRepository.findByIdForUpdate(2L)).thenReturn(Optional.of(bong));
 
+    assertEquals(
+        HttpStatus.BAD_REQUEST,
+        assertThrows(ApiException.class, () -> stayService.rescheduleStay(2L, null)).getStatus());
+    assertEquals(
+        HttpStatus.BAD_REQUEST,
+        assertThrows(ApiException.class, () -> stayService.rescheduleStay(2L, request("2026-02-31")))
+            .getStatus());
     assertEquals(
         HttpStatus.BAD_REQUEST,
         assertThrows(ApiException.class, () -> stayService.rescheduleStay(2L, request("2026-12-22")))
@@ -142,7 +157,7 @@ class StayServiceProblem2Test {
   @Test
   void rescheduleBlocksFullTargetCapacityWith409() {
     Stay milo = stay(1L, KennelType.SMALL, "2026-12-25", 400_000, StayStatus.BOOKED, 0, 0);
-    when(stayRepository.findById(1L)).thenReturn(Optional.of(milo));
+    when(stayRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(milo));
     when(stayRepository.countByCheckInDateAndKennelTypeAndStatus(
             LocalDate.of(2026, 12, 26), KennelType.SMALL, StayStatus.BOOKED))
         .thenReturn(4L);
