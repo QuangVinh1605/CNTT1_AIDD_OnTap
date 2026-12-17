@@ -1,5 +1,6 @@
 package com.pawcare.service;
 
+import com.pawcare.dto.CompleteStayRequest;
 import com.pawcare.dto.CreateStayRequest;
 import com.pawcare.dto.RescheduleHistoryResponse;
 import com.pawcare.dto.RescheduleLogResponse;
@@ -162,6 +163,37 @@ public class StayService {
   public RescheduleHistoryResponse getRescheduleHistory(Long stayId) {
     findStayOrThrow(stayId);
     return new RescheduleHistoryResponse(stayId, loadRescheduleHistory(stayId));
+  }
+
+  @Transactional
+  public Stay completeStay(Long stayId, CompleteStayRequest request) {
+    Stay stay = findStayOrThrow(stayId);
+    if (stay.getStatus() != StayStatus.BOOKED) {
+      throw new ApiException(HttpStatus.CONFLICT, "Only BOOKED stays can be completed");
+    }
+
+    String rawCode =
+        (request == null || request.getLoyaltyCode() == null) ? "" : request.getLoyaltyCode().trim();
+    String appliedCode = null;
+    int discount = 0;
+
+    if (!rawCode.isEmpty()) {
+      if (!"PAW10".equals(rawCode)) {
+        throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid loyalty code: " + rawCode);
+      }
+      if (stay.getNights() < 2) {
+        throw new ApiException(
+            HttpStatus.BAD_REQUEST, "Loyalty code PAW10 requires at least 2 nights");
+      }
+      discount = Math.min((int) Math.round(stay.getTotalPrice() * 0.10), 100_000);
+      appliedCode = "PAW10";
+    }
+
+    stay.setLoyaltyCode(appliedCode);
+    stay.setDiscount(discount);
+    stay.setFinalAmount(stay.getTotalPrice() + stay.getTotalFee() - discount);
+    stay.setStatus(StayStatus.COMPLETED);
+    return stayRepository.save(stay);
   }
 
   private List<RescheduleLogResponse> loadRescheduleHistory(Long stayId) {
